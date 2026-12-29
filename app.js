@@ -62,14 +62,13 @@ function addRow(job) {
   job.view=create('button','link','预览文字');
   job.view.hidden=true;
   job.view.onclick=()=>preview(job,true);
-  function resetJob() {
+  job.reset=()=>{
     job.output=null;
     job.view.hidden=true;
     job.note.className='';
     job.note.textContent=`共 ${job.pdf.numPages} 页`;
-    update();
-  }
-  job.input.oninput=resetJob;
+  };
+  job.input.oninput=()=>{job.reset();update()};
   const remove=create('button');
   remove.setAttribute('aria-label','移除 '+job.file.name);
   remove.innerHTML='<svg class="i"><use href="#close"/></svg>';
@@ -109,6 +108,10 @@ async function addFiles(files) {
   }
 }
 $('#picker').onchange=e=>{addFiles([...e.target.files]);e.target.value=''};
+$('#modes').onchange=()=>{
+  for (const job of jobs) if (job.output || job.note.classList.contains('error')) job.reset();
+  update();
+};
 $('#fresh').onclick=()=>{
   for (const job of jobs.splice(0)) job.pdf.destroy();
   $('#list').replaceChildren();
@@ -126,22 +129,38 @@ window.ondrop=e=>{
 $('#help').onclick=()=>$('#guide').showModal();
 for (const button of document.querySelectorAll('dialog .head button')) button.onclick=()=>button.closest('dialog').close();
 
+function previewContent(lines) {
+  const article=create('article');
+  for (const line of lines) {
+    if (!line.table) {
+      article.append(create('div','',line.text || '〔图片〕'));
+      continue;
+    }
+    const table=create('table');
+    for (const cells of line.table.rows) {
+      const row=table.insertRow();
+      for (const cell of cells) row.insertCell().textContent=cell.map(l=>l.text).join('\n');
+    }
+    article.append(table);
+  }
+  return article;
+}
 async function preview(job,output) {
   const dialog=$('#preview'),paper=$('#paper');
   let index=0;
   const count=output?job.output.length:job.pdf.numPages;
-  $('#preview h2').textContent=(output?'提取文字 · ':'原文 · ')+job.file.name;
+  const imageOnly=output && job.output[0].imageOnly;
+  $('#preview h2').textContent=(imageOnly?'选中页面 · ':output?'提取文字 · ':'原文 · ')+job.file.name;
   dialog.showModal();
   async function draw() {
     $('#prev').disabled=$('#next').disabled=true;
     $('.nav span').textContent=`${index+1} / ${count}${output?'　原文第 '+job.output[index].number+' 页':''}`;
     paper.textContent='加载中…';
     try {
-      if (output) {
-        const lines=job.output[index].lines;
-        paper.replaceChildren(create('article','',lines.map(l=>l.text || '〔图片〕').join('\n')));
+      if (output && !imageOnly) {
+        paper.replaceChildren(previewContent(job.output[index].lines));
       } else {
-        const page=await job.pdf.getPage(index+1);
+        const page=await job.pdf.getPage(imageOnly?job.output[index].number:index+1);
         paper.replaceChildren(await render(page,1.5));
         page.cleanup();
       }
@@ -178,6 +197,7 @@ $('#start').onclick=async ()=>{
     }
   }
   lock(true);
+  const mode=$('input[name=mode]:checked').value;
   const start=performance.now(), files=[], names=new Set();
   $('.status').hidden=false;
   $('#progress').value=0;
@@ -195,9 +215,9 @@ $('#start').onclick=async ()=>{
       try {
         for (const number of job.pages) {
           const report=state=>job.note.textContent=`${state} · 第 ${number} 页`;
-          report('正在转换');
+          report(mode==='image'?'正在生成页面图片':'正在转换');
           const page=await job.pdf.getPage(number);
-          try {pages.push({...await extract(page,report),number})}
+          try {pages.push({...await extract(page,report,mode),number})}
           finally {page.cleanup()}
           $('#progress').value=++done/total;
           showTime();
@@ -206,11 +226,18 @@ $('#start').onclick=async ()=>{
         let name=base+'.docx',n=2;
         while(names.has(name.toLowerCase())) name=`${base} (${n++}).docx`;
         names.add(name.toLowerCase());
-        files.push({name,blob:await word(pages)});
+        files.push({name,blob:await word(pages,mode)});
         job.output=pages;
+        job.view.textContent=mode==='image'?'预览页面':'预览文字';
         job.view.hidden=false;
         const scans=pages.filter(p=>p.ocr).length, images=pages.filter(p=>p.fallback).length;
-        job.note.textContent=`转换完成 · ${pages.length} 页`+(scans?` · OCR ${scans} 页，请核对`:'')+(images?` · ${images} 页未识别出文字，已保留原图`:'');
+        const tables=pages.reduce((n,p)=>n+p.lines.filter(l=>l.table).length,0);
+        const summary=[`转换完成 · ${pages.length} 页`];
+        if (mode==='image') summary.push('整页图片，文字不可编辑');
+        if (tables) summary.push(`${tables} 个可编辑表格`);
+        if (scans) summary.push(`OCR ${scans} 页，请核对`);
+        if (images) summary.push(`${images} 页未识别出文字，已保留原图`);
+        job.note.textContent=summary.join(' · ');
       } catch(e) {
         job.note.className='error';
         job.note.textContent='转换失败，请尝试减少页数或检查本地资源是否完整';
@@ -238,7 +265,7 @@ $('#start').onclick=async ()=>{
     lock(false);
   }
 };
-if (!window.pdfjsLib || !window.JSZip) {
+if (!window.pdfjsLib || !window.JSZip || typeof tableGrids!=='function' || typeof mergeParagraphs!=='function') {
   lock(true);
   alertUser('本地组件未加载，请完整解压文件夹，并用新版 Edge 或 Chrome 打开 index.html。');
 }

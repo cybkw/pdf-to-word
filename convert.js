@@ -64,11 +64,13 @@ async function recognize(canvas) {
   }
   const {data}=await ocrWorker.recognize(canvas,{}, {text:true,blocks:true});
   const lines=[];
+  let paraId=0;
   for (const block of data.blocks || []) for (const para of block.paragraphs) {
+    paraId++;
     for (const line of para.lines) {
-      const {x0,y0,y1}=line.bbox;
+      const {x0,x1,y0,y1}=line.bbox;
       const text=line.text.trim().replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu,'');
-      if (text) lines.push({text,x:x0,y:y1,size:Math.max(10,(y1-y0)*1.1)});
+      if (text) lines.push({text,x:x0,end:x1,y:y1,size:Math.max(10,(y1-y0)*1.1),paraId});
     }
   }
   if (!lines.length && data.text.trim()) {
@@ -77,15 +79,88 @@ async function recognize(canvas) {
   return lines;
 }
 
-function textLines(content, view) {
-  const fragments=[];
+// TextContent can combine several paint operations into one string. Match
+// glyphs in reading order so inline colour changes survive those joins.
+function pageGraphics(list,view) {
+  const ops=pdfjsLib.OPS, stack=[], boxes=[], spans=[];
+  let matrix=view.transform, color, slanted=false, glyphs='';
+  for (let i=0;i<list.fnArray.length;i++) {
+    const op=list.fnArray[i],args=list.argsArray[i];
+    if (op===ops.save || op===ops.paintFormXObjectBegin) {
+      stack.push({matrix,color,slanted});
+      if (op===ops.paintFormXObjectBegin && args[0]) matrix=pdfjsLib.Util.transform(matrix,args[0]);
+    } else if (op===ops.restore || op===ops.paintFormXObjectEnd) {
+      if (stack.length) ({matrix,color,slanted}=stack.pop());
+    } else if (op===ops.transform) matrix=pdfjsLib.Util.transform(matrix,args);
+    else if (op===ops.setFillRGBColor) color=/^#[0-9a-f]{6}$/i.test(args[0])?args[0].slice(1).toUpperCase():undefined;
+    else if (op===ops.setFillColorN || op===ops.setFillTransparent) color=undefined;
+    else if (op===ops.beginText) slanted=false;
+    else if (op===ops.setTextMatrix) {
+      const [a,b,c,d]=args[0];
+      slanted=Math.abs(b)<.01 && Math.abs(c)>.12*Math.abs(d) && a!==0;
+    } else if (op===ops.showText) {
+      const text=args[0].map(g=>g?.unicode || '').join('').normalize('NFKC').replace(/\s/g,'');
+      if (!text) continue;
+      glyphs+=text;
+      const last=spans.at(-1);
+      if (last && last.color===color && last.slanted===slanted) last.end=glyphs.length;
+      else spans.push({color,slanted,end:glyphs.length});
+    } else if (op===ops.paintImageXObject || op===ops.paintInlineImageXObject) {
+      const [a,b,c,d,e,f]=matrix;
+      const x=Math.max(0,e+Math.min(0,a)+Math.min(0,c)), y=Math.max(0,f+Math.min(0,b)+Math.min(0,d));
+      const w=Math.min(view.width-x,Math.abs(a)+Math.abs(c)),h=Math.min(view.height-y,Math.abs(b)+Math.abs(d));
+      if (w>24 && h>24) boxes.push({x,y,w,h});
+    }
+  }
+
+  let cursor=0, span=0;
+  function styledRuns(text,style) {
+    const key=text.normalize('NFKC').replace(/\s/g,'');
+    const offset=glyphs.slice(cursor,cursor+key.length+64).indexOf(key);
+    if (offset<0 || !key) return [{...style,text}];
+    cursor+=offset;
+    const runs=[];
+    for (const c of text) {
+      if (!/\s/u.test(c)) while (spans[span]?.end<=cursor) span++;
+      const {color,slanted}=spans[span] || {};
+      const italic=style.italic || slanted;
+      const prev=runs.at(-1);
+      if (prev && prev.color===color && prev.italic===italic) prev.text+=c;
+      else runs.push({...style,color,italic,text:c});
+      cursor+=c.normalize('NFKC').replace(/\s/g,'').length;
+    }
+    return runs;
+  }
+  return {boxes,styledRuns};
+}
+
+function fontStyle(font) {
+  const name=(font?.name || '').replace(/^[A-Z]{6}\+/,'');
+  const families=[
+    [/yahei|微软雅黑/i,'Microsoft YaHei'],[/simsun|宋体/i,'宋体'],[/simhei|黑体/i,'黑体'],
+    [/fangsong|仿宋/i,'仿宋'],[/kaiti|楷体/i,'楷体'],[/times|serif$/i,'Times New Roman'],
+    [/courier|mono/i,'Courier New'],[/calibri/i,'Calibri'],[/arial|helvetica|sans/i,'Arial']
+  ];
+  return {font:families.find(([re])=>re.test(name))?.[1],
+    bold:!!(font?.bold || font?.black || /bold|black|heavy|semibold|粗体/i.test(name)),
+    italic:!!(font?.italic || /italic|oblique/i.test(name))};
+}
+function fragmentsOf(content,page,view,styledRuns) {
+  const parts=[],styles=new Map();
   for (const it of content.items) {
     if (!it.str?.trim()) continue;
     const m=pdfjsLib.Util.transform(view.transform,it.transform);
-    const size=Math.hypot(m[2],m[3]) || it.height || 11;
-    fragments.push({text:it.str,x:m[4],y:m[5],end:m[4]+it.width,size,
-      bold:/bold|black/i.test(content.styles[it.fontName]?.fontFamily || '')});
+    const size=Math.abs(m[3]) || Math.hypot(m[2],m[3]) || it.height || 11;
+    if (!styles.has(it.fontName)) styles.set(it.fontName,fontStyle(
+      page.commonObjs.has(it.fontName)?page.commonObjs.get(it.fontName):null));
+    const style={...styles.get(it.fontName),size};
+    parts.push({x:m[4],y:m[5],end:m[4]+it.width*view.scale*page.userUnit,
+      size,runs:styledRuns(it.str,style)});
   }
+  return parts;
+}
+
+function textLines(fragments) {
   fragments.sort((a,b)=>a.y-b.y);
   const rows=[];
   for (const f of fragments) {
@@ -97,37 +172,51 @@ function textLines(content, view) {
     row.parts.push(f);
   }
   return rows.map(row=>{
-    const parts=row.parts.sort((a,b)=>a.x-b.x);
-    let text='',end=0;
+    const parts=row.parts.sort((a,b)=>a.x-b.x),runs=[],tabs=[];
+    let end=0, size=0;
     for (const part of parts) {
-      const gap=part.x-end;
-      if (text && gap>part.size*1.2) text+='\t';
-      else if (text && gap>part.size*.14 && !/\s$/.test(text) && !/^\s/.test(part.text)) text+=' ';
-      text+=part.text;
-      end=part.end;
+      const gap=part.x-end, first=part.runs[0];
+      let prefix='';
+      if (runs.length && gap>part.size*1.2) {
+        prefix='\t';
+        tabs.push(part.x);
+      }
+      else if (runs.length && gap>part.size*.14 && !/\s$/.test(runs.at(-1).text) && !/^\s/.test(first.text)) prefix=' ';
+      runs.push({...first,text:prefix+first.text},...part.runs.slice(1));
+      end=Math.max(part.end,end);
+      size=Math.max(size,part.size);
     }
-    return {text:text.trim(),x:parts[0].x,y:row.y,size:Math.max(...parts.map(p=>p.size)),bold:parts.some(p=>p.bold)};
+    runs[0].text=runs[0].text.trimStart();
+    runs.at(-1).text=runs.at(-1).text.trimEnd();
+    return {text:runs.map(r=>r.text).join(''),x:parts[0].x,y:row.y,size,end,runs,tabs,
+      bold:runs.every(r=>r.bold)};
   });
 }
 
-// Locate standalone raster figures, ignoring masks and decorative backgrounds.
-async function figures(page,view) {
-  const list=await page.getOperatorList(), ops=pdfjsLib.OPS;
-  const stack=[], boxes=[];
-  let matrix=view.transform;
-  for (let i=0;i<list.fnArray.length;i++) {
-    const op=list.fnArray[i],args=list.argsArray[i];
-    if (op===ops.save) stack.push(matrix);
-    if (op===ops.restore) matrix=stack.pop() || view.transform;
-    if (op===ops.transform) matrix=pdfjsLib.Util.transform(matrix,args);
-    if (op!==ops.paintImageXObject && op!==ops.paintInlineImageXObject) continue;
-    const [a,b,c,d,e,f]=matrix;
-    const x=Math.max(0,e+Math.min(0,a)+Math.min(0,c)), y=Math.max(0,f+Math.min(0,b)+Math.min(0,d));
-    const w=Math.min(view.width-x,Math.abs(a)+Math.abs(c)),h=Math.min(view.height-y,Math.abs(b)+Math.abs(d));
-    if (w>24 && h>24) boxes.push({x,y,w,h});
+// Only remove text from the normal flow after validating the entire grid.
+function arrangePage(parts,grids) {
+  const tables=[],remaining=new Set(parts);
+  for (const {xs,ys} of grids) {
+    const cells=ys.slice(1).map(()=>xs.slice(1).map(()=>[]));
+    const used=[],columns=new Set(),rows=new Set();
+    let valid=true;
+    for (const f of remaining) {
+      const x=(f.x+f.end)/2, y=f.y-f.size*.36;
+      if (y<ys[0] || y>=ys.at(-1) || x<xs[0] || x>=xs.at(-1)) continue;
+      const j=xs.findIndex(v=>v>x)-1, i=ys.findIndex(v=>v>y)-1;
+      if (f.x<xs[j]-2 || f.end>xs[j+1]+2) {valid=false;break}
+      cells[i][j].push(f);
+      used.push(f);
+      rows.add(i);
+      columns.add(j);
+    }
+    if (!valid || rows.size<2 || columns.size<2 || used.length<3) continue;
+    for (const f of used) remaining.delete(f);
+    tables.push({x:xs[0],y:ys[0],lastY:ys.at(-1),table:{xs,ys,rows:cells.map(row=>row.map(textLines))}});
   }
-  return boxes;
+  return [...textLines([...remaining]),...tables].sort((a,b)=>a.y-b.y);
 }
+
 function snapshot(canvas,box,scale) {
   const c=document.createElement('canvas');
   c.width=Math.max(1,Math.round(box.w*scale));
@@ -135,30 +224,38 @@ function snapshot(canvas,box,scale) {
   c.getContext('2d').drawImage(canvas,box.x*scale,box.y*scale,c.width,c.height,0,0,c.width,c.height);
   return {...box,image:c.toDataURL('image/jpeg',.9).split(',')[1]};
 }
-async function extract(page,report) {
+async function extract(page,report,mode='smart') {
   const view=page.getViewport({scale:1});
-  let lines=textLines(await page.getTextContent(),view);
-  const boxes=await figures(page,view);
-  const area=view.width*view.height;
-  const large=boxes.some(b=>b.w*b.h>area*.55);
-  const chars=lines.map(l=>l.text).join('').replace(/[\s\uFFFD\uE000-\uF8FF]/g,'');
+  const paper={width:view.width,height:view.height};
+  function picturePage(canvas,imageOnly) {
+    return {...paper,imageOnly,fallback:!imageOnly,lines:[{
+      x:0,y:0,w:view.width,h:view.height,image:canvas.toDataURL('image/jpeg',.95).split(',')[1]
+    }]};
+  }
+  if (mode==='image') return picturePage(await render(page,3),true);
+
+  const [content,list]=await Promise.all([page.getTextContent(),page.getOperatorList()]);
+  const {boxes,styledRuns}=pageGraphics(list,view);
+  const parts=fragmentsOf(content,page,view,styledRuns);
+  const large=boxes.some(b=>b.w*b.h>view.width*view.height*.55);
+  const chars=content.items.map(it=>it.str).join('').replace(/[\s\uFFFD\uE000-\uF8FF]/g,'');
   if (!chars || (large && chars.length<15)) {
     report('正在识别扫描页');
     const canvas=await render(page,3.2);
     const scanned=await recognize(canvas);
-    if (scanned.length) return {width:canvas.width,lines:scanned,ocr:true};
-    if (!lines.length) return {width:view.width,lines:[{
-      x:0,y:0,w:view.width,h:view.height,image:canvas.toDataURL('image/jpeg',.88).split(',')[1]
-    }],fallback:true};
+    if (scanned.length) return {...paper,ocr:true,sourceWidth:canvas.width,
+      lines:mergeParagraphs(scanned,canvas.width,mode)};
+    if (!parts.length) return picturePage(canvas,false);
   }
-  const pictures=boxes.filter(b=>!lines.some(
-    l=>l.x>=b.x && l.x<b.x+b.w && l.y>b.y && l.y<b.y+b.h));
+  const lines=arrangePage(parts,tableGrids(list,view));
+  const pictures=boxes.filter(b=>!parts.some(
+    f=>f.x>=b.x && f.x<b.x+b.w && f.y>b.y && f.y<b.y+b.h));
   if (pictures.length) {
     const canvas=await render(page,2);
     for (const box of pictures) lines.push(snapshot(canvas,box,canvas.width/view.width));
     lines.sort((a,b)=>a.y-b.y);
   }
-  return {width:view.width,lines};
+  return {...paper,lines:mergeParagraphs(lines,view.width,mode)};
 }
 
 const xml = s=>s.replace(/[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu,'')
@@ -168,49 +265,123 @@ const ns='http://schemas.openxmlformats.org/';
 const rel=ns+'officeDocument/2006/relationships';
 const pack=ns+'package/2006/relationships';
 const decl='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
-function drawing(id,width,height) {
+function drawing(id,width,height,fullPage=false) {
   const dims=`cx="${Math.round(width*12700)}" cy="${Math.round(height*12700)}"`;
-  return `<w:r><w:drawing><wp:inline><wp:extent ${dims}/><wp:docPr id="${id}" name="Figure ${id}"/>
+  // Anchor full-page images to the page origin, independent of font metrics.
+  const frame=fullPage?`<wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1">
+    <wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>
+    <wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV>
+    <wp:extent ${dims}/><wp:wrapNone/>`:`<wp:inline><wp:extent ${dims}/>`;
+  return `<w:r><w:drawing>${frame}<wp:docPr id="${id}" name="Figure ${id}"/>
   <a:graphic><a:graphicData uri="${ns}drawingml/2006/picture"><pic:pic>
   <pic:nvPicPr><pic:cNvPr id="${id}" name="image.jpg"/><pic:cNvPicPr/></pic:nvPicPr>
   <pic:blipFill><a:blip r:embed="rId${id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
   <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext ${dims}/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
-  </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`;
+  </pic:pic></a:graphicData></a:graphic></wp:${fullPage?'anchor':'inline'}></w:drawing></w:r>`;
 }
-async function word(pages) {
-  const zip=new JSZip();
-  const links=[], paragraphs=[];
+const twips=pt=>Math.round(pt*20);
+function paperSize(page,mode) {
+  // Word limits page edges to 22 inches. Preserve the aspect ratio when scaling.
+  if (mode==='edit') return {w:595.3,h:841.9};
+  const ratio=Math.min(1,1584/Math.max(page.width,page.height));
+  const min=mode==='image'?36:216;
+  return {w:Math.max(min,page.width*ratio),h:Math.max(min,page.height*ratio)};
+}
+function section({w,h}) {
+  const x=twips(Math.min(w*.07,42)),y=twips(Math.min(h*.05,36));
+  return `<w:sectPr><w:pgSz w:w="${twips(w)}" w:h="${twips(h)}"${w>h?' w:orient="landscape"':''}/>
+    <w:pgMar w:top="${y}" w:bottom="${y}" w:left="${x}" w:right="${x}" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>`;
+}
+function wordRuns(line,format) {
+  const {edit,scale}=format;
+  return (line.runs || [line]).map(r=>{
+    const points=(r.size || 11)*scale;
+    const size=edit?(points>=16?32:22):Math.round(Math.min(72,Math.max(6,points))*2);
+    const family=edit?'':r.font;
+    const east=family && /[\u3400-\u9fff]|YaHei/.test(family);
+    const latin=family && !east?family:'Arial';
+    const color=(!edit && r.color && r.color!=='FFFFFF')?`<w:color w:val="${r.color}"/>`:'';
+    return `<w:r><w:rPr><w:rFonts w:ascii="${latin}" w:hAnsi="${latin}" w:eastAsia="${east?family:'宋体'}"/>
+      ${r.bold?'<w:b/>':''}${r.italic?'<w:i/>':''}${color}<w:sz w:val="${size}"/></w:rPr>
+      <w:t xml:space="preserve">${xml(r.text)}</w:t></w:r>`;
+  }).join('');
+}
+function wordTable({xs,ys,rows},format,indent) {
+  const width=twips(Math.min(format.bodyWidth-indent,(xs.at(-1)-xs[0])*format.scale));
+  const edges=xs.map(x=>Math.round((x-xs[0])*width/(xs.at(-1)-xs[0])));
+  const widths=edges.slice(1).map((x,i)=>x-edges[i]);
+  const borders=['top','left','bottom','right','insideH','insideV'].map(edge=>
+    `<w:${edge} w:val="single" w:sz="5" w:color="8591A3"/>`).join('');
+  const grid=widths.map(w=>`<w:gridCol w:w="${w}"/>`).join('');
+  const content=rows.map((row,j)=>{
+    const height=twips((ys[j+1]-ys[j])*format.scale);
+    const trPr=format.edit?'':`<w:trPr><w:trHeight w:val="${height}" w:hRule="atLeast"/></w:trPr>`;
+    return '<w:tr>'+trPr+row.map((cell,i)=>{
+      const text=cell.map(l=>`<w:p><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr>${wordRuns(l,format)}</w:p>`).join('');
+      return `<w:tc><w:tcPr><w:tcW w:w="${widths[i]}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>${text || '<w:p/>'}</w:tc>`;
+    }).join('')+'</w:tr>';
+  }).join('');
+  return `<w:tbl><w:tblPr><w:tblW w:w="${width}" w:type="dxa"/><w:tblInd w:w="${twips(indent)}" w:type="dxa"/>
+    <w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/>
+    <w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="100" w:type="dxa"/>
+      <w:bottom w:w="40" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>
+    </w:tblPr><w:tblGrid>${grid}</w:tblGrid>${content}</w:tbl>`;
+}
+async function word(pages,mode='smart') {
+  const zip=new JSZip(), links=[], paragraphs=[];
+  const edit=mode==='edit';
+  const sizes=pages.map(p=>paperSize(p,mode));
+  const sections=sizes.map(section);
   for (const [index,page] of pages.entries()) {
-    const left=page.lines.reduce((min,l)=>Math.min(min,l.x),page.width*.12);
-    const scale=595/page.width;
+    const {w,h}=sizes[index], source=page.sourceWidth || page.width;
+    const bodyWidth=w-2*Math.min(w*.07,42), scale=w/source;
+    const format={edit,scale,bodyWidth};
+    const left=page.lines.reduce((min,l)=>Math.min(min,l.x),source*.12);
+    // Use a new section for a different page size, or for a page-anchored image.
+    const split=index+1<pages.length && (page.imageOnly || sections[index]!==sections[index+1]);
     let last=0;
     for (const [j,l] of page.lines.entries()) {
-      const pageBreak=index && !j ? '<w:pageBreakBefore/>' : '';
-      const indent=Math.min(405,Math.max(0,(l.x-left)*scale*.9));
+      const pageBreak=index && !j && !page.imageOnly && sections[index]===sections[index-1]?'<w:pageBreakBefore/>':'';
+      const end=split && j===page.lines.length-1?sections[index]:'';
+      const indent=edit || l.align==='center' || l.align==='right'?0:
+        Math.min(bodyWidth*.8,Math.max(0,(l.x-left)*scale));
+      const first=edit?0:Math.min(bodyWidth*.15,(l.firstIndent || 0)*scale);
+      const gap=!j?0:edit?5:Math.max(0,Math.min(24,(l.y-last-(l.size || 0)*1.2)*scale));
+      if (l.table) {
+        // A table cannot directly carry paragraph breaks or section properties.
+        if (pageBreak || j) paragraphs.push(`<w:p><w:pPr>${pageBreak}<w:spacing w:before="${twips(gap)}" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>`);
+        paragraphs.push(wordTable(l.table,format,indent));
+        if (end) paragraphs.push(`<w:p><w:pPr><w:spacing w:line="20" w:lineRule="exact"/>${end}</w:pPr></w:p>`);
+        last=l.lastY;
+        continue;
+      }
       let run;
-      const points=Math.min(48,Math.max(7,(l.size || 12)*scale*.94));
-      const gap=j ? Math.max(0,Math.min(18,(l.y-last)*scale-points*1.2)) : 0;
       if (l.image) {
         const id=links.length+1;
         zip.file(`word/media/${id}.jpg`,l.image,{base64:true});
         links.push(`<Relationship Id="rId${id}" Type="${rel}/image" Target="media/${id}.jpg"/>`);
-        const ratio=Math.min(scale,(498-indent)/l.w,730/l.h);
-        run=drawing(id,l.w*ratio,l.h*ratio);
+        const ratio=Math.min(scale,(bodyWidth-indent)/l.w,(h*.86)/l.h);
+        run=page.imageOnly?drawing(id,w,h,true):drawing(id,l.w*ratio,l.h*ratio);
         last=l.y+l.h;
         l.image=null;
       } else {
-        const size=Math.round(points*2);
-        run=`<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:eastAsia="宋体"/>
-        ${l.bold || points>=16?'<w:b/>':''}<w:sz w:val="${size}"/></w:rPr>
-        <w:t xml:space="preserve">${xml(l.text)}</w:t></w:r>`;
-        last=l.y;
+        run=wordRuns(l,format);
+        last=l.lastY ?? l.y;
       }
-      paragraphs.push(`<w:p><w:pPr>${pageBreak}<w:widowControl w:val="0"/><w:spacing w:before="${Math.round(gap*20)}" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:left="${Math.round(indent*20)}"/></w:pPr>${run}</w:p>`);
+      const align=edit?'left':l.align || 'left';
+      const tabs=l.tabs?.length?'<w:tabs>'+l.tabs.map(x=>{
+        const stop=indent+(x-l.x)*Math.min(scale,(bodyWidth-indent)/(l.end-l.x));
+        return `<w:tab w:val="left" w:pos="${twips(stop)}"/>`;
+      }).join('')+'</w:tabs>':'';
+      paragraphs.push(`<w:p><w:pPr>${pageBreak}<w:widowControl w:val="0"/>${tabs}
+        <w:spacing w:before="${twips(gap)}" w:after="0" w:line="240" w:lineRule="auto"/>
+        <w:ind w:left="${twips(indent)}" w:firstLine="${twips(first)}"/><w:jc w:val="${align}"/>${end}</w:pPr>${run}</w:p>`);
     }
   }
+  paragraphs.push(sections.at(-1));
   zip.file('[Content_Types].xml',decl+`<Types xmlns="${ns}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
   zip.file('_rels/.rels',decl+`<Relationships xmlns="${pack}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="word/document.xml"/></Relationships>`);
   zip.file('word/_rels/document.xml.rels',decl+`<Relationships xmlns="${pack}">${links.join('')}</Relationships>`);
-  zip.file('word/document.xml',decl+`<w:document xmlns:w="${ns}wordprocessingml/2006/main" xmlns:r="${rel}" xmlns:wp="${ns}drawingml/2006/wordprocessingDrawing" xmlns:a="${ns}drawingml/2006/main" xmlns:pic="${ns}drawingml/2006/picture"><w:body>${paragraphs.join('')}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="800" w:bottom="800" w:left="900" w:right="900" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`);
+  zip.file('word/document.xml',decl+`<w:document xmlns:w="${ns}wordprocessingml/2006/main" xmlns:r="${rel}" xmlns:wp="${ns}drawingml/2006/wordprocessingDrawing" xmlns:a="${ns}drawingml/2006/main" xmlns:pic="${ns}drawingml/2006/picture"><w:body>${paragraphs.join('')}</w:body></w:document>`);
   return zip.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
 }
