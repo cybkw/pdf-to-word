@@ -1,11 +1,11 @@
 {
   "name": "pdf-to-word",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "scripts": {
     "build": "node build.mjs",
-    "test": "node check.mjs && node check-modes.mjs",
+    "test": "node check.mjs && node check-modes.mjs && node check-queue.mjs && node check-large.mjs",
     "pack:offline": "node pack.mjs"
   },
   "devDependencies": {

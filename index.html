@@ -52,9 +52,12 @@
 </div>
 </fieldset>
 <div class="actions"><label><input type="checkbox" id="auto" checked>完成后自动下载</label>
+<div class="commands">
+<button id="cancel" hidden>取消全部</button>
+<button id="pause" class="primary" hidden>暂停</button>
 <button class="primary" id="start">开始转换</button>
-<button class="primary" id="download" hidden><svg class="i"><use href="#down"/></svg><span></span></button></div>
-<div class="status" aria-live="polite" hidden><progress id="progress" max="1" value="0"></progress><div id="info"></div></div>
+<button class="primary" id="download" hidden><svg class="i"><use href="#down"/></svg><span></span></button></div></div>
+<div class="status" hidden><progress id="progress" aria-label="本次转换进度" max="1" value="0"></progress><div id="info"></div></div>
 </div>
 </section>
 <div role="alert" id="message" hidden></div>
@@ -69,7 +72,8 @@
 <h3>2　设置页码</h3><p>留空转换全部页，也可输入 1-3,5,8。按原文顺序导出，重复页只保留一次。</p>
 <h3>3　选择转换模式</h3><p>同一批文件使用相同模式。「智能还原」尽量保留对齐、字号和颜色。「编辑优先」合并换行并统一正文格式。两种模式都能识别文字页中的规则网格表格，扫描页会使用本地简体中文和英文 OCR。</p>
 <p>遇到盖章文件或复杂排版，可选「原样保留」。每页以图片写入 Word，跳过 OCR，文字不可编辑。</p>
-<h3>4　转换并下载</h3><p>单份下载 DOCX，多份下载 ZIP。切换模式可重新转换。请核对金额、姓名和日期，尤其是扫描件、合并单元格和多栏内容。</p></dialog>
+<h3>4　管理任务</h3><p>文件按列表顺序逐页处理。暂停和取消可能需要等当前页处理完。取消单份会跳过它，取消全部会保留已完成的文档。队列停止后，可单独重试失败或取消的文件。</p>
+<h3>5　保存结果</h3><p>多份文件可逐份下载，也可打包 ZIP。文件较大时，建议关闭自动下载并逐份保存。取消、部分失败或单项重试后请手动下载。换模式会清除全部转换结果，修改页码只重置相应文件。关闭页面前请保存需要的文件。</p></dialog>
 <dialog id="preview"><div class="head"><h2></h2><button aria-label="关闭"><svg class="i"><use href="#close"/></svg></button></div>
 <div id="paper"></div><div class="nav"><button id="prev">上一页</button><span></span><button id="next">下一页</button></div></dialog>
 <dialog id="unlock"><form><h2>打开加密文件</h2><p></p><input type="password" autocomplete="off" placeholder="输入 PDF 打开密码" aria-label="打开密码" required><div class="actions"><button type="button">取消</button><button class="primary">打开</button></div></form></dialog>

@@ -7,18 +7,97 @@ class LocalFiles {
     return binary(pdfFiles[filename]);
   }
 }
-function openPdf(data, ask) {
-  if (!pdfjsLib.GlobalWorkerOptions.workerPort) {
-    const url = workerURL(pdfSource);
-    pdfjsLib.GlobalWorkerOptions.workerPort = new Worker(url);
-    pdfjsLib.GlobalWorkerOptions.workerPort.addEventListener('message',()=>URL.revokeObjectURL(url),{once:true});
-  }
-  const task = pdfjsLib.getDocument({data, isEvalSupported:false, useWorkerFetch:false,
+async function openPdf(file, ask) {
+  const range = isLargePdf(file) ? new pdfjsLib.PDFDataRangeTransport(file.size, null) : null;
+  const source = range
+    ? {range, rangeChunkSize:256*1024, disableAutoFetch:true, disableStream:true}
+    : {data:file instanceof Uint8Array ? file : new Uint8Array(await file.arrayBuffer())};
+  // A failed range has no rejection callback in PDF.js. Keep its worker
+  // isolated so we can terminate it without affecting other documents.
+  const port = range ? pdfPort() : (pdfjsLib.GlobalWorkerOptions.workerPort ||= pdfPort());
+  const worker = pdfjsLib.PDFWorker.create({port});
+  const task = pdfjsLib.getDocument({...source, worker, isEvalSupported:false, useWorkerFetch:false,
     CMapReaderFactory:LocalFiles, StandardFontDataFactory:LocalFiles, WasmFactory:LocalFiles});
   task.onPassword = (provide, reason) => ask(reason === 2).then(value => {
     provide(value === null ? new Error('cancelled') : value);
   });
-  return task.promise.catch(async error => {await task.destroy(); throw error});
+  if (!range) return task.promise.catch(async error => {await task.destroy(); throw error});
+
+  const controller = new AbortController();
+  const state = {signal:controller.signal, pending:0};
+  pdfReads.set(task,state);
+  async function dispose(error) {
+    if (task.destroyed) return;
+    range.abort();
+    controller.abort(error);
+    try {
+      // PDF.js can wait indefinitely for a missing range during teardown.
+      const done = task.destroy();
+      if (error || state.pending) done.catch(()=>{});
+      else await done;
+    } finally {
+      worker.destroy();
+      port.terminate();
+    }
+  }
+  range.abort = () => { file = null };
+  range.requestDataRange = async (begin,end) => {
+    if (!file) return;
+    try {
+      const data = await file.slice(begin,end).arrayBuffer();
+      if (data.byteLength !== end-begin) throw Error('PDF 分片读取不完整');
+      if (file) range.onDataRange(begin,new Uint8Array(data));
+    } catch (error) {
+      await dispose(error);
+    }
+  };
+  try {
+    const pdf = await withPdfRead(task,()=>task.promise);
+    pdf.destroy = () => dispose();
+    return pdf;
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+function isLargePdf(file) {
+  return file.size >= 2*1024*1024;
+}
+function pdfPort() {
+  const url = workerURL(pdfSource);
+  try {return new Worker(url)}
+  finally {URL.revokeObjectURL(url)}
+}
+const pdfReads = new WeakMap();
+async function withPdfRead(pdf, work) {
+  const state = pdfReads.get(pdf.loadingTask || pdf);
+  if (!state) return work();
+  const {signal} = state;
+  signal.throwIfAborted();
+  const failure = Promise.withResolvers();
+  const abort = () => failure.reject(signal.reason);
+  signal.addEventListener('abort',abort);
+  state.pending++;
+  try {return await Promise.race([work(),failure.promise])}
+  finally {
+    state.pending--;
+    signal.removeEventListener('abort',abort);
+  }
+}
+
+function readPdfPage(pdf,number) {
+  // PDF.js 5.4.624 checks a shared page limit synchronously in getPage().
+  // Scope it to this document, restoring it before any async work can interleave.
+  const mapper=pdfjsLib.PagesMapper?.instance;
+  if (!mapper || mapper.pagesNumber===pdf.numPages) return pdf.getPage(number);
+  const previous=mapper.pagesNumber;
+  try {
+    mapper.pagesNumber=pdf.numPages;
+    return pdf.getPage(number);
+  } finally {
+    mapper.pagesNumber=previous;
+  }
 }
 
 function pageNumbers(range, count) {
@@ -115,10 +194,19 @@ function pageGraphics(list,view) {
 
   let cursor=0, span=0;
   function styledRuns(text,style) {
-    const key=text.normalize('NFKC').replace(/\s/g,'');
+    const normalized=text.normalize('NFKC');
+    const key=normalized.replace(/\s/g,'');
     const offset=glyphs.slice(cursor,cursor+key.length+64).indexOf(key);
     if (offset<0 || !key) return [{...style,text}];
     cursor+=offset;
+    // A single style normally covers the entire fragment. Only walk individual
+    // characters if a style boundary or Unicode normalization requires it.
+    if (!/^\s/.test(text)) while (spans[span]?.end<=cursor) span++;
+    if (normalized===text && cursor+key.length<=spans[span]?.end) {
+      const {color,slanted}=spans[span];
+      cursor+=key.length;
+      return [{...style,color,italic:style.italic || slanted,text}];
+    }
     const runs=[];
     for (const c of text) {
       if (!/\s/u.test(c)) while (spans[span]?.end<=cursor) span++;
@@ -217,22 +305,35 @@ function arrangePage(parts,grids) {
   return [...textLines([...remaining]),...tables].sort((a,b)=>a.y-b.y);
 }
 
-function snapshot(canvas,box,scale) {
+// Encode directly to binary, without constructing a base64 copy of every page.
+async function jpeg(canvas,quality) {
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',quality));
+  if (!blob) throw Error('无法生成页面图片');
+  return blob;
+}
+async function snapshot(canvas,box,scale) {
   const c=document.createElement('canvas');
-  c.width=Math.max(1,Math.round(box.w*scale));
-  c.height=Math.max(1,Math.round(box.h*scale));
-  c.getContext('2d').drawImage(canvas,box.x*scale,box.y*scale,c.width,c.height,0,0,c.width,c.height);
-  return {...box,image:c.toDataURL('image/jpeg',.9).split(',')[1]};
+  try {
+    c.width=Math.max(1,Math.round(box.w*scale));
+    c.height=Math.max(1,Math.round(box.h*scale));
+    c.getContext('2d').drawImage(canvas,box.x*scale,box.y*scale,c.width,c.height,0,0,c.width,c.height);
+    return {...box,image:await jpeg(c,.9)};
+  } finally {c.width=c.height=0}
+}
+async function withPageCanvas(page,scale,consume) {
+  const canvas=await render(page,scale);
+  try {return await consume(canvas)}
+  finally {canvas.width=canvas.height=0}
 }
 async function extract(page,report,mode='smart') {
   const view=page.getViewport({scale:1});
   const paper={width:view.width,height:view.height};
-  function picturePage(canvas,imageOnly) {
+  async function picturePage(canvas,imageOnly) {
     return {...paper,imageOnly,fallback:!imageOnly,lines:[{
-      x:0,y:0,w:view.width,h:view.height,image:canvas.toDataURL('image/jpeg',.95).split(',')[1]
+      x:0,y:0,w:view.width,h:view.height,image:await jpeg(canvas,.95)
     }]};
   }
-  if (mode==='image') return picturePage(await render(page,3),true);
+  if (mode==='image') return withPageCanvas(page,3,canvas=>picturePage(canvas,true));
 
   const [content,list]=await Promise.all([page.getTextContent(),page.getOperatorList()]);
   const {boxes,styledRuns}=pageGraphics(list,view);
@@ -241,18 +342,21 @@ async function extract(page,report,mode='smart') {
   const chars=content.items.map(it=>it.str).join('').replace(/[\s\uFFFD\uE000-\uF8FF]/g,'');
   if (!chars || (large && chars.length<15)) {
     report('正在识别扫描页');
-    const canvas=await render(page,3.2);
-    const scanned=await recognize(canvas);
-    if (scanned.length) return {...paper,ocr:true,sourceWidth:canvas.width,
-      lines:mergeParagraphs(scanned,canvas.width,mode)};
-    if (!parts.length) return picturePage(canvas,false);
+    const result=await withPageCanvas(page,3.2,async canvas=>{
+      const scanned=await recognize(canvas);
+      if (scanned.length) return {...paper,ocr:true,sourceWidth:canvas.width,
+        lines:mergeParagraphs(scanned,canvas.width,mode)};
+      if (!parts.length) return picturePage(canvas,false);
+    });
+    if (result) return result;
   }
   const lines=arrangePage(parts,tableGrids(list,view));
   const pictures=boxes.filter(b=>!parts.some(
     f=>f.x>=b.x && f.x<b.x+b.w && f.y>b.y && f.y<b.y+b.h));
   if (pictures.length) {
-    const canvas=await render(page,2);
-    for (const box of pictures) lines.push(snapshot(canvas,box,canvas.width/view.width));
+    await withPageCanvas(page,2,async canvas=>{
+      for (const box of pictures) lines.push(await snapshot(canvas,box,canvas.width/view.width));
+    });
     lines.sort((a,b)=>a.y-b.y);
   }
   return {...paper,lines:mergeParagraphs(lines,view.width,mode)};
@@ -327,22 +431,76 @@ function wordTable({xs,ys,rows},format,indent) {
       <w:bottom w:w="40" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>
     </w:tblPr><w:tblGrid>${grid}</w:tblGrid>${content}</w:tbl>`;
 }
-async function word(pages,mode='smart') {
-  const zip=new JSZip(), links=[], paragraphs=[];
-  const edit=mode==='edit';
-  const sizes=pages.map(p=>paperSize(p,mode));
-  const sections=sizes.map(section);
-  for (const [index,page] of pages.entries()) {
-    const {w,h}=sizes[index], source=page.sourceWidth || page.width;
+class ZipLimitError extends Error {}
+function zipBlob(zip,options={},onProgress,stored=new Map()) {
+  return new Promise((resolve,reject)=>{
+    // JSZip reads every Blob immediately. With streaming headers, defer each
+    // read until its own header arrives, including JPEGs inside the DOCX.
+    const waiting=new Map();
+    let size=0;
+    for (const [name,blob] of stored) {
+      size+=blob.size;
+      if (size>=0xffffffff) throw new ZipLimitError();
+      const data=new Promise(start=>waiting.set(name,()=>start(blob)));
+      zip.file(name,data,{compression:'STORE'});
+    }
+    stored.clear();
+    if (Object.keys(zip.files).length>=0xffff) throw new ZipLimitError();
+    const stream=zip.generateInternalStream({...options,streamFiles:true,type:'uint8array'});
+    zip=null;
+    // Bound JS buffers without concatenating a full-size Uint8Array.
+    const parts=[],chunks=[];
+    let aborted=false,total=0,buffered=0;
+    stream.on('data',(chunk,meta)=>{
+      if (aborted) return;
+      try {
+        onProgress?.(meta.percent);
+        total+=chunk.byteLength;
+        if (total>=0xffffffff) throw new ZipLimitError();
+        if (waiting.has(meta.currentFile)) {
+          waiting.get(meta.currentFile)();
+          waiting.delete(meta.currentFile);
+        }
+        chunks.push(chunk);
+        buffered+=chunk.byteLength;
+        if (buffered>=4*1024*1024) {
+          parts.push(new Blob(chunks));
+          chunks.length=buffered=0;
+        }
+      } catch (error) {
+        aborted=true;
+        stream.pause();
+        waiting.clear();
+        chunks.length=parts.length=0;
+        reject(error);
+      }
+    }).on('error',reject).on('end',()=>{
+      if (aborted) return;
+      try {resolve(new Blob(parts.concat(chunks),{type:options.mimeType || 'application/zip'}))}
+      catch (error) {reject(error)}
+      finally {chunks.length=parts.length=0}
+    }).resume();
+  });
+}
+
+function createWordWriter(mode='smart') {
+  const links=[],body=[decl+`<w:document xmlns:w="${ns}wordprocessingml/2006/main" xmlns:r="${rel}" xmlns:wp="${ns}drawingml/2006/wordprocessingDrawing" xmlns:a="${ns}drawingml/2006/main" xmlns:pic="${ns}drawingml/2006/picture"><w:body>`];
+  const edit=mode==='edit',media=new Map();
+  // Only the last page needs lookahead to decide where a section ends.
+  let zip=new JSZip(),pending,previousSection;
+  function writePending(nextSection) {
+    const {page,size,currentSection}=pending;
+    const paragraphs=[];
+    const {w,h}=size, source=page.sourceWidth || page.width;
     const bodyWidth=w-2*Math.min(w*.07,42), scale=w/source;
     const format={edit,scale,bodyWidth};
     const left=page.lines.reduce((min,l)=>Math.min(min,l.x),source*.12);
     // Use a new section for a different page size, or for a page-anchored image.
-    const split=index+1<pages.length && (page.imageOnly || sections[index]!==sections[index+1]);
+    const split=nextSection && (page.imageOnly || currentSection!==nextSection);
     let last=0;
     for (const [j,l] of page.lines.entries()) {
-      const pageBreak=index && !j && !page.imageOnly && sections[index]===sections[index-1]?'<w:pageBreakBefore/>':'';
-      const end=split && j===page.lines.length-1?sections[index]:'';
+      const pageBreak=!j && !page.imageOnly && currentSection===previousSection?'<w:pageBreakBefore/>':'';
+      const end=split && j===page.lines.length-1?currentSection:'';
       const indent=edit || l.align==='center' || l.align==='right'?0:
         Math.min(bodyWidth*.8,Math.max(0,(l.x-left)*scale));
       const first=edit?0:Math.min(bodyWidth*.15,(l.firstIndent || 0)*scale);
@@ -358,12 +516,11 @@ async function word(pages,mode='smart') {
       let run;
       if (l.image) {
         const id=links.length+1;
-        zip.file(`word/media/${id}.jpg`,l.image,{base64:true});
+        media.set(`word/media/${id}.jpg`,l.image);
         links.push(`<Relationship Id="rId${id}" Type="${rel}/image" Target="media/${id}.jpg"/>`);
         const ratio=Math.min(scale,(bodyWidth-indent)/l.w,(h*.86)/l.h);
         run=page.imageOnly?drawing(id,w,h,true):drawing(id,l.w*ratio,l.h*ratio);
         last=l.y+l.h;
-        l.image=null;
       } else {
         run=wordRuns(l,format);
         last=l.lastY ?? l.y;
@@ -377,11 +534,28 @@ async function word(pages,mode='smart') {
         <w:spacing w:before="${twips(gap)}" w:after="0" w:line="240" w:lineRule="auto"/>
         <w:ind w:left="${twips(indent)}" w:firstLine="${twips(first)}"/><w:jc w:val="${align}"/>${end}</w:pPr>${run}</w:p>`);
     }
+    body.push(paragraphs.join(''));
+    previousSection=currentSection;
   }
-  paragraphs.push(sections.at(-1));
-  zip.file('[Content_Types].xml',decl+`<Types xmlns="${ns}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
-  zip.file('_rels/.rels',decl+`<Relationships xmlns="${pack}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="word/document.xml"/></Relationships>`);
-  zip.file('word/_rels/document.xml.rels',decl+`<Relationships xmlns="${pack}">${links.join('')}</Relationships>`);
-  zip.file('word/document.xml',decl+`<w:document xmlns:w="${ns}wordprocessingml/2006/main" xmlns:r="${rel}" xmlns:wp="${ns}drawingml/2006/wordprocessingDrawing" xmlns:a="${ns}drawingml/2006/main" xmlns:pic="${ns}drawingml/2006/picture"><w:body>${paragraphs.join('')}</w:body></w:document>`);
-  return zip.generateAsync({type:'blob',compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
+  function add(page) {
+    if (!zip) throw Error('文档已封装');
+    const size=paperSize(page,mode),currentSection=section(size);
+    if (pending) writePending(currentSection);
+    pending={page,size,currentSection};
+  }
+  function finish(onProgress) {
+    if (!pending) throw Error('没有待导出的页面');
+    writePending();
+    pending=null;
+    body.push(previousSection,'</w:body></w:document>');
+    zip.file('[Content_Types].xml',decl+`<Types xmlns="${ns}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`);
+    zip.file('_rels/.rels',decl+`<Relationships xmlns="${pack}"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="word/document.xml"/></Relationships>`);
+    zip.file('word/_rels/document.xml.rels',decl+`<Relationships xmlns="${pack}">${links.join('')}</Relationships>`);
+    zip.file('word/document.xml',new Blob(body));
+    body.length=links.length=0;
+    const result=zipBlob(zip,{compression:'DEFLATE',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'},onProgress,media);
+    zip=null;
+    return result;
+  }
+  return {add,finish};
 }

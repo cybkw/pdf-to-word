@@ -63,11 +63,11 @@ try {
   assert.match(await page.innerText('#message'),/页码不正确/);
   await page.fill('.range input','1,1');
   await click('#start');
-  async function getDownload() {
+  async function getDownload(prefix='') {
     const event=page.waitForEvent('download',{timeout:30000});
     await click('#download');
     const download=await event;
-    const path=dir+'/'+download.suggestedFilename();
+    const path=dir+'/'+prefix+download.suggestedFilename();
     await download.saveAs(path);
     return JSZip.loadAsync(readFileSync(path));
   }
@@ -107,6 +107,36 @@ try {
   await click('#preview .head button');
   await click('#fresh');
   await page.waitForSelector('#empty');
+
+  // With unequal page counts the last PDF must not limit earlier documents.
+  const long=file(pdf,'两页.pdf'), short=file(scan,'扫描.pdf');
+  for (const pair of [[long,short],[short,long]]) {
+    await input.setInputFiles(pair);
+    await page.waitForSelector('.row:nth-child(2)');
+    await page.uncheck('#auto');
+    await click('#start');
+    await page.waitForSelector('#download',{timeout:30000});
+    const batch=await getDownload(pair[0]===long?'long-first-':'short-first-');
+    const expected=pair.map(f=>f.name.replace('.pdf','.docx'));
+    assert.deepEqual(Object.keys(batch.files),expected);
+    for (const name of expected) {
+      const doc=await JSZip.loadAsync(await batch.file(name).async('nodebuffer'));
+      const body=await doc.file('word/document.xml').async('text');
+      if (name==='两页.docx') {
+        assert.match(body,/中文合同/);
+        assert.match(body,/第二页/);
+        assert.equal(body.match(/<w:pageBreakBefore\/>/g)?.length,1);
+      } else assert.match(body,/2026/);
+    }
+    assert.ok(await page.isHidden('#message'));
+    await page.getByRole('button',{name:'两页.pdf',exact:true}).click();
+    await page.waitForSelector('#paper canvas');
+    await click('#next');
+    await page.waitForSelector('#paper canvas');
+    assert.equal(await page.innerText('.nav span'),'2 / 2');
+    await click('#preview .head button');
+    await click('#fresh');
+  }
   await input.setInputFiles(file(pdf));
   await page.waitForSelector('.filename');
   assert.deepEqual(network,[]);
