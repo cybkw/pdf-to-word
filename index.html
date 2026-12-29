@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: blob: 'wasm-unsafe-eval'; style-src 'self' file: 'unsafe-inline'; worker-src blob:; font-src blob: data:; img-src blob: data: file:; connect-src blob: data:; form-action 'none'; base-uri 'none'">
+<title>轻页 · PDF 转 Word</title>
+<link rel="stylesheet" href="style.css">
+<script src="assets/pdf.js" defer></script>
+<script src="assets/zip.js" defer></script>
+<script src="convert.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+<symbol id="folder" viewBox="0 0 24 24"><path d="M3 18V5a1 1 0 0 1 1-1h5l2 3h8a1 1 0 0 1 1 1v2M3 19l2.5-8a1 1 0 0 1 1-.7H22L19 20H4z"/></symbol>
+<symbol id="lock" viewBox="0 0 24 24"><path d="M12 2 3.8 5v6c0 5 3.5 8.5 8.2 11 4.7-2.5 8.2-6 8.2-11V5z"/><path d="m8.5 12 2.3 2.3 4.8-5"/></symbol>
+<symbol id="scan" viewBox="0 0 24 24"><path d="M3 8V4h5m8 0h5v4m0 8v4h-5m-8 0H3v-4m5-7h8m-4 0v7m-2 0h4"/></symbol>
+<symbol id="stack" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+<symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+</svg>
+<header><div class="bar">
+<div class="brand"><svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#3167f6"/><path fill="#accaff" d="m7 13 19-6v22L7 33z"/><path fill="#fff" d="m13 9 20 4v19l-20-4z"/><path d="m18 16 10 2m-10 3 7 1.4" stroke="#4271f8" stroke-linecap="round" stroke-width="2"/></svg>轻页</div>
+<div class="tools"><span class="local">离线运行</span><button id="help"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 0 1 6 0c0 2.5-3 2.5-3 4.5M12 17h.01"/></svg>使用说明</button></div>
+</div></header>
+<main>
+<section class="hero"><h1>PDF 转 <span>Word</span></h1><p>将 PDF 转换为可编辑的 Word 文档<span>，</span><br>文件始终留在本机</p></section>
+<input id="picker" type="file" multiple accept=".pdf,application/pdf" hidden>
+<section class="card" id="drop">
+<div id="empty">
+<img src="papers.svg" width="270" height="145" alt="">
+<h2>拖放 PDF 文件到这里</h2>
+<p>支持多选，可一次转换多个文件</p>
+<button id="choose" class="primary"><svg class="i"><use href="#folder"/></svg>选择 PDF 文件</button>
+</div>
+<div id="queue" hidden>
+<div class="head"><h2 id="count"></h2><button id="fresh" hidden>重新选择</button><button id="add"><svg class="i"><use href="#plus"/></svg>添加文件</button></div>
+<div id="list"></div>
+<div class="actions"><label><input type="checkbox" id="auto" checked>完成后自动下载</label>
+<button class="primary" id="start">开始转换</button>
+<button class="primary" id="download" hidden><svg class="i"><use href="#down"/></svg><span></span></button></div>
+<div class="status" aria-live="polite" hidden><progress id="progress" max="1" value="0"></progress><div id="info"></div></div>
+</div>
+</section>
+<div role="alert" id="message" hidden></div>
+<section class="features">
+<div><i><svg class="i"><use href="#lock"/></svg></i><div><h3>本地转换</h3><p>无需联网<span>，无需上传</span></p></div></div>
+<div><i><svg class="i"><use href="#scan"/></svg></i><div><h3>扫描件识别</h3><p><span>自动识别</span>中英文文字</p></div></div>
+<div><i><svg class="i"><use href="#stack"/></svg></i><div><h3>批量处理</h3><p><span>多份文档</span>打包为 ZIP</p></div></div>
+</section>
+</main>
+<dialog id="guide"><div class="head"><h2>使用说明</h2><button aria-label="关闭"><svg class="i"><use href="#close"/></svg></button></div>
+<h3>1　选择文件</h3><p>拖入或选择一个或多个 PDF。点击文件名可以预览原文。加密文件需输入打开密码，导出的 Word 和 ZIP 不带密码。</p>
+<h3>2　设置页码</h3><p>留空转换全部页，也可输入 1-3,5,8。按原文顺序导出，重复页只保留一次。</p>
+<h3>3　转换并下载</h3><p>文字页直接提取，无文字层的页面会启动本地简体中文和英文 OCR，可能需要较长时间。完成后可预览提取的文字，单份下载 DOCX，多份下载 ZIP。</p>
+<h3>转换效果</h3><p>保留基本字号、缩进和分页。复杂表格、多栏、插图及手写内容可能丢失或错位。请对照原文核对识别结果，尤其是金额、姓名和日期。</p></dialog>
+<dialog id="preview"><div class="head"><h2></h2><button aria-label="关闭"><svg class="i"><use href="#close"/></svg></button></div>
+<div id="paper"></div><div class="nav"><button id="prev">上一页</button><span></span><button id="next">下一页</button></div></dialog>
+<dialog id="unlock"><form><h2>打开加密文件</h2><p></p><input type="password" autocomplete="off" placeholder="输入 PDF 打开密码" aria-label="打开密码" required><div class="actions"><button type="button">取消</button><button class="primary">打开</button></div></form></dialog>
+</body>
+</html>

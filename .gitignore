@@ -1,0 +1,13 @@
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+.tmp/
+.claude/settings.local.json
+node_modules/
+assets/
+*.zip
